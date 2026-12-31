@@ -1,0 +1,58 @@
+# ==============================================================================
+# LBF OS - BUILD DO AUDPLAY (RING3 - SOFTWARE)
+#
+# Estrutura: todo o codigo MP3 vive em Runtime_sdk/audio_mp3/
+#   mp3_parser   frames MPEG, indice, Xing/VBR
+#   mp3_tables   tabelas da especificacao (const, .rodata)
+#   mp3_dec      decoder Layer III
+#   audplay      interface + fontes WAV/MP3
+# ==============================================================================
+
+# 1. Compilação do código fonte do binhex
+gcc -O3 -msse3 -m64 -ffreestanding -fno-stack-protector -fno-pie -Isystem -I. -c Runtime_sdk/Software/Game_craft/craft.c -o Runtime_sdk/Software/Game_craft/craft.o
+
+# 2. Linkagem estática final utilizando o LD
+ld -m elf_x86_64 -T user.ld -static -o craft.elf \
+    system/crt0.o \
+    Runtime_sdk/Software/Game_craft/craft.o \
+    Runtime_sdk/engine/lbf_gfx.o \
+    Runtime_sdk/engine/lbf_render.o \
+    Runtime_sdk/engine/lbf_scene.o \
+    Runtime_sdk/engine/lbf_audio.o \
+    Runtime_sdk/sdk/libgui.o \
+    Runtime_sdk/sdk/TScrollBar.o \
+    Runtime_sdk/sdk/TListView.o \
+    Runtime_sdk/sdk/TComboBox.o \
+    Runtime_sdk/sdk/TComboBoxEx.o \
+    Runtime_sdk/sdk/TButton.o \
+    Runtime_sdk/sdk/TEdit.o \
+    Runtime_sdk/sdk/TMemo.o \
+    Runtime_sdk/sdk/TCheckBox.o \
+    Runtime_sdk/sdk/TRadioButton.o \
+    Runtime_sdk/sdk/TLabel.o \
+    Runtime_sdk/sdk/TImage.o \
+    Runtime_sdk/sdk/TStringGrid.o \
+    Runtime_sdk/sdk/TForm.o \
+    Runtime_sdk/sdk/TClipboard.o \
+    gui/gui.o \
+    gui/wm.o \
+    gui/z_order.o \
+    gui/gui_interaction.o \
+    system/graphics.o \
+    system/fonts.o \
+    system/utf_8.o \
+    system/string.o \
+    system/lv_icons.o \
+    system/sysutils.o \
+    system/setjmp_asm.o \
+    events/input_events.o \
+    Runtime_sdk/components/TOS_IPC.o \
+    Runtime_sdk/components/TOSSerial.o \
+    system/memcpy_asm.o \
+    system/memset_asm.o \
+    system/syscall_asm.o \
+    system/malloc.o
+
+# 3. Copiar para a imagem do disco FAT do S.O.
+mcopy -o -i disco_sata.img craft.elf ::/
+

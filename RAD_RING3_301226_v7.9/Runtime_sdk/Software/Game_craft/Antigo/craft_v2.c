@@ -1,0 +1,1960 @@
+/* ============================================================================
+   LBF-CRAFT v1.0 — MINECRAFT DE LADO PARA O LBF-OS
+   
+   Mundo procedural de 512x128 blocos, oito biomas, cavernas, minerios,
+   agua, ciclo dia/noite. Jogador com a fisica do Mario v4.3.
+   Dois modos: CRIATIVO (voar, blocos infinitos) e SOBREVIVENCIA.
+   
+   ---------------------------------------------------------------------------
+   NASCIMENTO — a licao do Mario v4.3
+   
+   no_chao=false, posicionado um bloco acima do solo. A fisica aterra
+   no primeiro frame. Nunca forcamos estado.
+   
+   PULO — constantes sagradas no codigo, nunca da configuracao.
+   
+   MORTE — nao perde nada. Volta ao nascimento e continua.
+   
+   ---------------------------------------------------------------------------
+   CONTROLOS
+     A/D ou setas      andar        ESPACO/W/cima   pular, nadar, subir
+     SHIFT             correr       S/baixo         descer (voo)
+     F                 voar (criativo)
+     G                 alternar criativo/sobrevivencia
+     Q / E             slot anterior / seguinte
+     1..9              escolher slot
+     rato              apontar bloco
+     clique            partir (segurar) ou colocar (botao direito)
+     N                 novo mundo   P pausa   ESC sair
+============================================================================ */
+
+#include "../sdk/libgui.h"
+#include "../system/graphics.h"
+#include "../gui/wm.h"
+#include "../system/string.h"
+#include "../system/liblib.h"
+#include "../system/sysutils.h"
+#include "../components/TOS_IPC.h"
+
+#include "CF_CONFIG.H"
+
+void gui_draw_form(TForm* form);
+void gui_render_form(TForm* form);
+extern void events_process_mouse(int x,int y,int pressed,int button);
+extern int64_t sys_gui_get_prop(void* handle,int prop);
+
+#define APP_TITLE   CFG_NOME_JOGO " " CFG_VERSAO
+#define M_PI_F      3.14159265358979f
+
+int my_app_slot = -1;
+TGUIEnvironment MyApp;
+
+/* ============================================================================
+   [1] TIPOS DE BLOCO
+============================================================================ */
+
+enum {
+    B_AR=0, B_RELVA, B_TERRA, B_PEDRA, B_AREIA, B_MADEIRA, B_FOLHA,
+    B_AGUA, B_CARVAO, B_FERRO, B_OURO, B_DIAMANTE, B_TIJOLO,
+    B_TOCHA, B_BEDROCK, B_VIDRO,
+    N_BLOCOS
+};
+
+typedef struct {
+    const char* nome;
+    uint32_t cor;
+    uint32_t cor_luz;
+    uint32_t cor_sombra;
+    int      dureza;       /* frames para partir */
+    int      solido;
+    int      textura;
+    int      emite_luz;
+    int      recolhivel;
+} TipoBloco;
+
+static const TipoBloco g_blocos[N_BLOCOS] = {
+  /* nome        cor       luz       sombra    dur sol tex luz rec */
+  { "AR",       0x000000, 0x000000, 0x000000,  0, 0, 0,  0, 0 },
+  { "RELVA",    0x4C9040, 0x6CBC58, 0x2C6024, 12, 1, 1,  0, 1 },
+  { "TERRA",    0x8C6038, 0xA87848, 0x5C3C20, 10, 1, 2,  0, 1 },
+  { "PEDRA",    0x808890, 0x9CA4AC, 0x585C64, 30, 1, 3,  0, 1 },
+  { "AREIA",    0xD8C88C, 0xF0E0A8, 0xA89858,  8, 1, 4,  0, 1 },
+  { "MADEIRA",  0x7C5830, 0x9C7040, 0x4C3418, 20, 1, 5,  0, 1 },
+  { "FOLHA",    0x3C8830, 0x58A848, 0x24601C,  4, 1, 6,  0, 1 },
+  { "AGUA",     0x2868C0, 0x4888E0, 0x184888,  0, 0, 7,  0, 0 },
+  { "CARVAO",   0x484C54, 0x60646C, 0x282C34, 36, 1, 8,  0, 1 },
+  { "FERRO",    0xA08878, 0xC0A898, 0x705848, 48, 1, 9,  0, 1 },
+  { "OURO",     0xD8B040, 0xF8D060, 0xA88020, 54, 1,10,  0, 1 },
+  { "DIAMANTE", 0x50D8D0, 0x80F8F0, 0x28A8A0, 72, 1,11,  0, 1 },
+  { "TIJOLO",   0xB05838, 0xD07858, 0x803820, 34, 1,12,  0, 1 },
+  { "TOCHA",    0xFFC040, 0xFFFF80, 0xC08020,  2, 0,13, 14, 1 },
+  { "BEDROCK",  0x303438, 0x484C50, 0x181C20,  0, 1,14,  0, 0 },
+  { "VIDRO",    0xC8E8F0, 0xF0FFFF, 0x98B8C0,  6, 1,15,  0, 1 }
+};
+
+/* ============================================================================
+   [2] BIOMAS
+============================================================================ */
+
+typedef struct {
+    const char* nome;
+    uint32_t ceu_topo, ceu_base;
+    uint32_t nuvem, nuvem_sombra;
+    uint32_t montanha;
+    int      superficie;
+    int      subsolo;
+    int      amplitude;
+    int      freq;
+    int      arvores;
+    int      agua;
+    int      neve;
+} Bioma;
+
+static const Bioma g_biomas[CF_NUM_BIOMAS] = {
+  { "PLANICIE",  0x2868D0,0x78B8F8, 0xFCFCFF,0xC4D4E8, 0x2A8C46,
+    B_RELVA, B_TERRA,  6, 3, 26, 1, 0 },
+  { "DESERTO",   0x5838A0,0xE8A060, 0xFFE8C0,0xD89870, 0x984438,
+    B_AREIA, B_AREIA,  8, 2,  4, 0, 0 },
+  { "NEVE",      0x506888,0xA8C0D8, 0xD8E0EC,0xB0BCD0, 0x8098B8,
+    B_RELVA, B_TERRA,  7, 3, 18, 1, 1 },
+  { "MONTANHA",  0x1C4878,0x68A8D8, 0xF4F8FF,0xBCCCE0, 0x305878,
+    B_PEDRA, B_PEDRA, 22, 5, 10, 0, 1 },
+  { "CANYON",    0x704028,0xD08850, 0xE8B878,0xC08850, 0x884838,
+    B_AREIA, B_PEDRA, 16, 4,  6, 0, 0 },
+  { "LITORAL",   0x1858A8,0x50C8E8, 0xFFFFFF,0xC0DCEC, 0x206088,
+    B_AREIA, B_AREIA,  4, 2, 14, 1, 0 },
+  { "PANTANO",   0x284838,0x6898A0, 0xB8C8C0,0x8898A0, 0x2C5840,
+    B_RELVA, B_TERRA,  3, 2, 30, 1, 0 },
+  { "VULCAO",    0x180C18,0x502838, 0x604850,0x382830, 0x402028,
+    B_PEDRA, B_PEDRA, 18, 5,  2, 0, 0 }
+};
+
+/* ============================================================================
+   [3] ESTADO DO MUNDO
+============================================================================ */
+
+static uint8_t g_tipo[WORLD_ROWS][WORLD_COLS];
+static uint8_t g_luz[WORLD_ROWS][WORLD_COLS];
+static uint8_t g_bioma_col[WORLD_COLS];
+static int16_t g_altura[WORLD_COLS];
+
+static float cam_x=0, cam_y=0;
+static uint32_t semente=0x1A2B3C4Du;
+static bool luz_suja=true;
+
+static int tick=0;
+static int dia_timer=0;
+static bool pausado=false, mudo=false;
+
+static int blocos_partidos=0, blocos_postos=0;
+static int prof_max=0;
+
+static char msg[80];
+static int msg_timer=0;
+static int shake=0, flash=0;
+
+static uint32_t rng_state=0xC0FFEE11u;
+
+typedef struct { float x,y,w,vel; int tipo; } Nuvem;
+static Nuvem g_nuv[CF_MAX_NUVENS];
+static int g_n_nuv=0;
+
+typedef struct { float x,y; int fase,brilho; } Estrela;
+static Estrela g_est[CF_MAX_ESTRELAS];
+static int g_n_est=0;
+static int cam_ix=0, cam_iy=0;   /* camara em pixels inteiros, para desenhar */
+static int  acao_cool=0;        /* bloqueia qualquer accao por N frames */
+static bool acao_feita=false;   /* ja agiu nesta pressao de botao */
+
+/* ============================================================================
+   [4] ESTADO DO JOGADOR
+============================================================================ */
+
+#define PULO_FORTE_C   (-11.2f)
+#define PULO_FRACO_C   (-10.2f)
+#define COYOTE_C       CFG_COYOTE
+#define JUMP_BUF_C     CFG_JUMP_BUF
+#define QUEDA_MAX_C    CFG_QUEDA_MAX
+#define PULO_CORTE_C   CFG_PULO_CORTE
+#define ACEL_C         CFG_ACEL
+#define ATRITO_C       CFG_ATRITO
+
+enum { MODO_CRIATIVO=0, MODO_SOBREVIV };
+
+typedef struct {
+    float x,y;
+    float vx,vy;
+    int   w,h;
+    bool  no_chao;
+    bool  na_agua;
+    bool  voando;
+    int   coyote;
+    int   jump_buf;
+    bool  pulando;
+    int   face;
+    int   anim;
+    int   invenc;
+    int   vida;
+    int   ar;
+    float queda_inicio;
+} JogadorCraft;
+
+static JogadorCraft g_p;
+static int g_modo = MODO_CRIATIVO;
+static float spawn_x=0, spawn_y=0;
+static int morte_timer=0;
+
+typedef struct { int tipo; int qtd; } Slot;
+static Slot g_inv[CF_INV_SLOTS];
+static int  g_slot=0;
+
+static int  esc_c=-1, esc_r=-1;
+static int  esc_prog=0, esc_total=0;
+
+static int  cur_c=-1, cur_r=-1;
+static bool cur_valido=false, cur_alcance=false;
+
+typedef struct { float x,y,dx,dy; int vida; uint32_t cor; } PartC;
+static PartC g_parts[CF_MAX_PARTS];
+
+static bool k_esq,k_dir,k_cima,k_baixo,k_corre,k_pulo;
+static int  mouse_x=0, mouse_y=0;
+static bool mouse_esq=false;
+static int  colocar_cool=0;
+
+/* ============================================================================
+   [5] HELPERS
+============================================================================ */
+
+/* ---------------------------------------------------------------------------
+   POSICAO CONTINUA DO RATO
+   
+   O IPC so entrega coordenadas no evento de clique. Sem isto o cursor
+   de bloco ficava parado onde clicaste pela ultima vez, longe do
+   jogador, e nada acontecia.
+   
+   get_mouse() da a posicao global do ecran. Subtraimos a origem da
+   janela para obter coordenadas locais — mesmo padrao do Bomberman
+   no arrasto da scrollbar.
+--------------------------------------------------------------------------- */
+static void Atualizar_Rato(void){
+    if(my_app_slot<0) return;
+    mouse_t mm;
+    get_mouse(&mm);
+    int lx=(int)mm.x - IPC_WINDOW_LIST[my_app_slot].x;
+    int ly=(int)mm.y - IPC_WINDOW_LIST[my_app_slot].y;
+
+    /* so actualiza se estiver dentro da arena — evita saltos quando
+       o rato sai para o painel ou para outra janela */
+    if(lx>=GX && lx<GX+GW && ly>=GY && ly<GY+GH){
+        mouse_x=lx;
+        mouse_y=ly;
+    }
+}
+
+static void s_copy(char* o,size_t n,const char* i){
+    if(!o||n==0) return;
+    if(!i) i="";
+    strncpy(o,i,n-1); o[n-1]='\0';
+}
+static void s_cat(char* o,size_t n,const char* i){
+    if(!o||n==0||!i) return;
+    size_t u=strlen(o);
+    if(u>=n-1) return;
+    strncat(o,i,n-u-1); o[n-1]='\0';
+}
+static void num_cat(char* o,size_t n,int v){
+    char b[16]; itoa((uint64_t)(uint32_t)v,b,10); s_cat(o,n,b);
+}
+static void Msg(const char* m){ s_copy(msg,sizeof(msg),m); msg_timer=110; }
+
+static float frand(void){
+    rng_state=rng_state*1103515245u+12345u;
+    return (float)((rng_state>>16)&0x7FFF)/32767.0f;
+}
+static int rand_int(int n){ return n<=0?0:(int)(frand()*(float)n)%n; }
+
+static float msin(float x){
+    while(x> M_PI_F) x-=2.0f*M_PI_F;
+    while(x<-M_PI_F) x+=2.0f*M_PI_F;
+    float x2=x*x,x3=x*x2,x5=x3*x2,x7=x5*x2;
+    return x-x3/6.0f+x5/120.0f-x7/5040.0f;
+}
+static float mcos(float x){ return msin(x+M_PI_F*0.5f); }
+static float fabsf_(float a){ return a<0?-a:a; }
+
+static uint32_t Shade(uint32_t c,int d){
+    int r=(int)((c>>16)&0xFF)+d;
+    int g=(int)((c>>8)&0xFF)+d;
+    int b=(int)(c&0xFF)+d;
+    if(r<0)r=0; if(r>255)r=255;
+    if(g<0)g=0; if(g>255)g=255;
+    if(b<0)b=0; if(b>255)b=255;
+    return ((uint32_t)r<<16)|((uint32_t)g<<8)|(uint32_t)b;
+}
+static uint32_t Mistura(uint32_t a,uint32_t b,int pct){
+    if(pct<0)pct=0; if(pct>100)pct=100;
+    int ar=(a>>16)&0xFF, ag=(a>>8)&0xFF, ab=a&0xFF;
+    int br=(b>>16)&0xFF, bg=(b>>8)&0xFF, bb=b&0xFF;
+    int r=ar+(br-ar)*pct/100;
+    int g=ag+(bg-ag)*pct/100;
+    int bl=ab+(bb-ab)*pct/100;
+    return ((uint32_t)r<<16)|((uint32_t)g<<8)|(uint32_t)bl;
+}
+static void Borda(int x,int y,int w,int h,uint32_t cor){
+    if(w<=0||h<=0) return;
+    graphics_fill_rect(x,y,w,1,cor);
+    graphics_fill_rect(x,y+h-1,w,1,cor);
+    graphics_fill_rect(x,y,1,h,cor);
+    graphics_fill_rect(x+w-1,y,1,h,cor);
+}
+static void ArenaRect(int x,int y,int w,int h,uint32_t cor){
+    if(w<1)w=1; if(h<1)h=1;
+    if(x<GX){ w-=(GX-x); x=GX; }
+    if(y<GY){ h-=(GY-y); y=GY; }
+    if(x+w>GX+GW) w=(GX+GW)-x;
+    if(y+h>GY+GH) h=(GY+GH)-y;
+    if(w>0&&h>0) graphics_fill_rect(x,y,w,h,cor);
+}
+
+/* ============================================================================
+   [6] RUIDO DETERMINISTICO
+============================================================================ */
+
+static uint32_t hash2(uint32_t x,uint32_t y,uint32_t s){
+    uint32_t h = x*374761393u + y*668265263u + s*2246822519u;
+    h = (h ^ (h>>13)) * 1274126177u;
+    return h ^ (h>>16);
+}
+
+static float ruido1(int x,int per,uint32_t s){
+    int i0 = x/per;
+    int frac = x - i0*per;
+    float t = (float)frac/(float)per;
+    t = t*t*(3.0f-2.0f*t);
+    float a = (float)(hash2((uint32_t)i0,0,s)&0xFFFF)/65535.0f;
+    float b = (float)(hash2((uint32_t)(i0+1),0,s)&0xFFFF)/65535.0f;
+    return a+(b-a)*t;
+}
+
+static float ruido2(int x,int y,int per,uint32_t s){
+    int ix=x/per, iy=y/per;
+    float fx=(float)(x-ix*per)/(float)per;
+    float fy=(float)(y-iy*per)/(float)per;
+    fx=fx*fx*(3.0f-2.0f*fx);
+    fy=fy*fy*(3.0f-2.0f*fy);
+    float a=(float)(hash2((uint32_t)ix,(uint32_t)iy,s)&0xFFFF)/65535.0f;
+    float b=(float)(hash2((uint32_t)(ix+1),(uint32_t)iy,s)&0xFFFF)/65535.0f;
+    float c=(float)(hash2((uint32_t)ix,(uint32_t)(iy+1),s)&0xFFFF)/65535.0f;
+    float d=(float)(hash2((uint32_t)(ix+1),(uint32_t)(iy+1),s)&0xFFFF)/65535.0f;
+    float ab=a+(b-a)*fx;
+    float cd=c+(d-c)*fx;
+    return ab+(cd-ab)*fy;
+}
+
+/* ============================================================================
+   [7] ACESSO AO MUNDO
+============================================================================ */
+
+static inline int Cel(int c,int r){
+    if(c<0||c>=WORLD_COLS) return B_BEDROCK;
+    if(r<0) return B_AR;
+    if(r>=WORLD_ROWS) return B_BEDROCK;
+    return g_tipo[r][c];
+}
+static inline void Set(int c,int r,int t){
+    if(c<0||c>=WORLD_COLS||r<0||r>=WORLD_ROWS) return;
+    g_tipo[r][c]=(uint8_t)t;
+}
+static inline bool Solida(int t){
+    if(t<0||t>=N_BLOCOS) return false;
+    return g_blocos[t].solido!=0;
+}
+static int Bioma_Em(int c){
+    if(c<0) c=0;
+    if(c>=WORLD_COLS) c=WORLD_COLS-1;
+    return g_bioma_col[c];
+}
+
+/* ============================================================================
+   [8] GERACAO DO MUNDO
+============================================================================ */
+
+static void Gerar_Biomas(void){
+    for(int c=0;c<WORLD_COLS;c++){
+        int reg=c/64;
+        uint32_t h=hash2((uint32_t)reg,777u,semente);
+        g_bioma_col[c]=(uint8_t)(h%CF_NUM_BIOMAS);
+    }
+}
+
+static int Altura_Em(int c){
+    const Bioma* B=&g_biomas[Bioma_Em(c)];
+    float n1=ruido1(c,64,semente);
+    float n2=ruido1(c,17,semente^0x9E3779B9u);
+    float n=n1*0.72f+n2*0.28f;
+    int alt=SURFACE_BASE - (int)((n-0.5f)*2.0f*(float)B->amplitude);
+    if(alt<8) alt=8;
+    if(alt>WORLD_ROWS-20) alt=WORLD_ROWS-20;
+    return alt;
+}
+
+static void Gerar_Terreno(void){
+    for(int r=0;r<WORLD_ROWS;r++)
+        for(int c=0;c<WORLD_COLS;c++)
+            g_tipo[r][c]=B_AR;
+
+    for(int c=0;c<WORLD_COLS;c++){
+        const Bioma* B=&g_biomas[Bioma_Em(c)];
+        int sup=Altura_Em(c);
+        g_altura[c]=(int16_t)sup;
+
+        for(int r=sup;r<WORLD_ROWS;r++){
+            int prof=r-sup;
+            int t;
+            if(r>=WORLD_ROWS-2)  t=B_BEDROCK;
+            else if(prof==0)     t=B->superficie;
+            else if(prof<4)      t=B->subsolo;
+            else                 t=B_PEDRA;
+            g_tipo[r][c]=(uint8_t)t;
+        }
+
+        if(B->agua){
+            for(int r=SEA_LEVEL;r<sup;r++)
+                if(g_tipo[r][c]==B_AR) g_tipo[r][c]=B_AGUA;
+        }
+    }
+}
+
+static void Gerar_Cavernas(void){
+    for(int c=2;c<WORLD_COLS-2;c++){
+        int sup=g_altura[c];
+        for(int r=sup+5;r<WORLD_ROWS-3;r++){
+            float n=ruido2(c,r,11,semente^0x51ED2701u);
+            float n2=ruido2(c,r,23,semente^0x2545F491u);
+            float v=n*0.6f+n2*0.4f;
+            int prof=r-sup;
+            float limiar=0.62f;
+            if(prof>20 && prof<60) limiar=0.58f;
+            if(v>limiar) g_tipo[r][c]=B_AR;
+        }
+    }
+}
+
+static void Gerar_Minerios(void){
+    for(int c=1;c<WORLD_COLS-1;c++){
+        int sup=g_altura[c];
+        for(int r=sup+4;r<WORLD_ROWS-2;r++){
+            if(g_tipo[r][c]!=B_PEDRA) continue;
+            int prof=r-sup;
+            uint32_t h=hash2((uint32_t)c,(uint32_t)r,semente^0xABCD1234u);
+            int sorte=(int)(h%1000);
+
+            int tipo=-1;
+            if(prof>60 && sorte<8)        tipo=B_DIAMANTE;
+            else if(prof>40 && sorte<18)  tipo=B_OURO;
+            else if(prof>18 && sorte<48)  tipo=B_FERRO;
+            else if(prof>6  && sorte<95)  tipo=B_CARVAO;
+
+            if(tipo>=0){
+                g_tipo[r][c]=(uint8_t)tipo;
+                int nv=1+(int)((h>>10)%3);
+                for(int k=0;k<nv;k++){
+                    int dc=(int)((h>>(k*3+4))&3)-1;
+                    int dr=(int)((h>>(k*3+7))&3)-1;
+                    int nc=c+dc, nr=r+dr;
+                    if(nc>0&&nc<WORLD_COLS-1&&nr>sup+3&&nr<WORLD_ROWS-2)
+                        if(g_tipo[nr][nc]==B_PEDRA) g_tipo[nr][nc]=(uint8_t)tipo;
+                }
+            }
+        }
+    }
+}
+
+static void Arvore(int c,int sup,int alta){
+    if(c<2||c>=WORLD_COLS-2) return;
+    int topo=sup-alta;
+    if(topo<4) return;
+    for(int r=topo;r<sup;r++) Set(c,r,B_MADEIRA);
+    for(int dr=-2;dr<=1;dr++){
+        int rr=topo+dr;
+        if(rr<1) continue;
+        int larg=(dr==-2)?1:2;
+        for(int dc=-larg;dc<=larg;dc++){
+            if(dc==0 && dr>=0) continue;
+            int cc=c+dc;
+            if(cc<0||cc>=WORLD_COLS) continue;
+            if(Cel(cc,rr)==B_AR) Set(cc,rr,B_FOLHA);
+        }
+    }
+    Set(c,topo-1,B_FOLHA);
+}
+
+static void Gerar_Arvores(void){
+    for(int c=3;c<WORLD_COLS-3;c++){
+        const Bioma* B=&g_biomas[Bioma_Em(c)];
+        if(B->arvores<=0) continue;
+        int sup=g_altura[c];
+        if(g_tipo[sup][c]!=B_RELVA && g_tipo[sup][c]!=B_AREIA) continue;
+        if(Cel(c,sup-1)!=B_AR) continue;
+
+        uint32_t h=hash2((uint32_t)c,999u,semente^0x7F4A7C15u);
+        if((int)(h%100) >= B->arvores) continue;
+
+        bool perto=false;
+        for(int k=1;k<=2;k++)
+            if(Cel(c-k,sup-1)==B_MADEIRA||Cel(c-k,sup-2)==B_MADEIRA) perto=true;
+        if(perto) continue;
+
+        Arvore(c,sup,4+(int)((h>>8)%4));
+    }
+}
+
+static void Gerar_Mundo(uint32_t s){
+    semente=s;
+    rng_state=s^0xC0FFEE11u;
+    Gerar_Biomas();
+    Gerar_Terreno();
+    Gerar_Cavernas();
+    Gerar_Minerios();
+    Gerar_Arvores();
+    blocos_partidos=0; blocos_postos=0; prof_max=0;
+    luz_suja=true;
+}
+
+/* ============================================================================
+   [9] ILUMINACAO
+============================================================================ */
+
+static void Recalcular_Luz(void){
+    for(int c=0;c<WORLD_COLS;c++){
+        int nivel=15;
+        for(int r=0;r<WORLD_ROWS;r++){
+            int t=g_tipo[r][c];
+            if(Solida(t) && t!=B_VIDRO && t!=B_FOLHA){
+                nivel-=3; if(nivel<0) nivel=0;
+            } else if(t==B_FOLHA){
+                nivel-=2; if(nivel<0) nivel=0;
+            }
+            if(g_blocos[t].emite_luz>nivel) nivel=g_blocos[t].emite_luz;
+            g_luz[r][c]=(uint8_t)nivel;
+        }
+    }
+    for(int p=0;p<4;p++){
+        if(p%2==0){
+            for(int r=0;r<WORLD_ROWS;r++)
+                for(int c=1;c<WORLD_COLS;c++){
+                    int v=g_luz[r][c-1]-1;
+                    if(v>g_luz[r][c]) g_luz[r][c]=(uint8_t)v;
+                }
+            for(int r=1;r<WORLD_ROWS;r++)
+                for(int c=0;c<WORLD_COLS;c++){
+                    int v=g_luz[r-1][c]-1;
+                    if(v>g_luz[r][c]) g_luz[r][c]=(uint8_t)v;
+                }
+        } else {
+            for(int r=0;r<WORLD_ROWS;r++)
+                for(int c=WORLD_COLS-2;c>=0;c--){
+                    int v=g_luz[r][c+1]-1;
+                    if(v>g_luz[r][c]) g_luz[r][c]=(uint8_t)v;
+                }
+            for(int r=WORLD_ROWS-2;r>=0;r--)
+                for(int c=0;c<WORLD_COLS;c++){
+                    int v=g_luz[r+1][c]-1;
+                    if(v>g_luz[r][c]) g_luz[r][c]=(uint8_t)v;
+                }
+        }
+    }
+    luz_suja=false;
+}
+
+/* ============================================================================
+   [10] ATMOSFERA E CICLO DIA/NOITE
+============================================================================ */
+
+static void Init_Atmosfera(void){
+    g_n_nuv=10;
+    for(int i=0;i<g_n_nuv;i++){
+        g_nuv[i].x=frand()*(float)(GW+240)-120.0f;
+        g_nuv[i].y=(float)(10+rand_int(110));
+        g_nuv[i].w=(float)(44+rand_int(58));
+        g_nuv[i].vel=0.04f+frand()*0.13f;
+        g_nuv[i].tipo=rand_int(3);
+    }
+    g_n_est=CF_MAX_ESTRELAS;
+    for(int i=0;i<g_n_est;i++){
+        g_est[i].x=frand()*(float)GW;
+        g_est[i].y=frand()*(float)(GH*0.55f);
+        g_est[i].fase=rand_int(240);
+        g_est[i].brilho=40+rand_int(60);
+    }
+}
+
+static void Update_Atmosfera(void){
+    for(int i=0;i<g_n_nuv;i++){
+        g_nuv[i].x-=g_nuv[i].vel;
+        float lim=g_nuv[i].w+140.0f;
+        if(g_nuv[i].x<-lim) g_nuv[i].x=(float)GW+90.0f+frand()*70.0f;
+    }
+    for(int i=0;i<g_n_est;i++){
+        g_est[i].fase++;
+        if(g_est[i].fase>=240) g_est[i].fase=0;
+    }
+}
+
+static float Frac_Dia(void){ return (float)dia_timer/(float)CFG_DIA_FRAMES; }
+
+static int Luz_Global(void){
+    float f=Frac_Dia();
+    float v;
+    if(f<0.20f)      v=0.18f;
+    else if(f<0.30f) v=0.18f+(f-0.20f)/0.10f*0.82f;
+    else if(f<0.70f) v=1.0f;
+    else if(f<0.80f) v=1.0f-(f-0.70f)/0.10f*0.82f;
+    else             v=0.18f;
+    return (int)(v*100.0f);
+}
+
+/* ============================================================================
+   [11] COLISAO E PARTICULAS
+============================================================================ */
+
+static bool Ret_Solido(float x,float y,int w,int h,int* cc,int* cr){
+    int c0=(int)(x/TILE);
+    int c1=(int)((x+w-1)/TILE);
+    int r0=(int)(y/TILE);
+    int r1=(int)((y+h-1)/TILE);
+    for(int r=r0;r<=r1;r++)
+        for(int c=c0;c<=c1;c++)
+            if(Solida(Cel(c,r))){ if(cc)*cc=c; if(cr)*cr=r; return true; }
+    return false;
+}
+
+static bool Toca_Agua(float x,float y,int w,int h){
+    int c0=(int)(x/TILE), c1=(int)((x+w-1)/TILE);
+    int r0=(int)(y/TILE), r1=(int)((y+h-1)/TILE);
+    for(int r=r0;r<=r1;r++)
+        for(int c=c0;c<=c1;c++)
+            if(Cel(c,r)==B_AGUA) return true;
+    return false;
+}
+
+static void Spawn_Parts(float cx,float cy,uint32_t cor,int n){
+    for(int k=0;k<n;k++)
+        for(int i=0;i<CF_MAX_PARTS;i++){
+            if(g_parts[i].vida>0) continue;
+            g_parts[i].x=cx; g_parts[i].y=cy;
+            float ang=frand()*2.0f*M_PI_F;
+            float spd=1.0f+frand()*3.2f;
+            g_parts[i].dx=mcos(ang)*spd;
+            g_parts[i].dy=msin(ang)*spd-1.4f;
+            g_parts[i].vida=12+rand_int(16);
+            g_parts[i].cor=cor;
+            break;
+        }
+}
+
+static void Update_Parts(void){
+    for(int i=0;i<CF_MAX_PARTS;i++){
+        PartC* p=&g_parts[i];
+        if(p->vida<=0) continue;
+        p->x+=p->dx; p->y+=p->dy;
+        p->dy+=0.22f; p->dx*=0.98f;
+        p->vida--;
+    }
+}
+
+/* ============================================================================
+   [12] INVENTARIO
+============================================================================ */
+
+static void Inv_Limpar(void){
+    for(int i=0;i<CF_INV_SLOTS;i++){ g_inv[i].tipo=B_AR; g_inv[i].qtd=0; }
+}
+
+static void Inv_Criativo(void){
+    static const int pal[CF_INV_SLOTS]={
+        B_RELVA,B_TERRA,B_PEDRA,B_TIJOLO,B_MADEIRA,
+        B_FOLHA,B_AREIA,B_VIDRO,B_TOCHA
+    };
+    for(int i=0;i<CF_INV_SLOTS;i++){
+        g_inv[i].tipo=pal[i];
+        g_inv[i].qtd=CF_INV_STACK;
+    }
+}
+
+static bool Inv_Add(int tipo,int n){
+    if(tipo<=B_AR||tipo>=N_BLOCOS) return false;
+    if(!g_blocos[tipo].recolhivel) return false;
+    for(int i=0;i<CF_INV_SLOTS;i++){
+        if(g_inv[i].tipo==tipo && g_inv[i].qtd<CF_INV_STACK){
+            int cabe=CF_INV_STACK-g_inv[i].qtd;
+            int poe=(n<cabe)?n:cabe;
+            g_inv[i].qtd+=poe;
+            n-=poe;
+            if(n<=0) return true;
+        }
+    }
+    for(int i=0;i<CF_INV_SLOTS;i++){
+        if(g_inv[i].tipo==B_AR || g_inv[i].qtd<=0){
+            g_inv[i].tipo=tipo;
+            g_inv[i].qtd=(n<CF_INV_STACK)?n:CF_INV_STACK;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool Inv_Gastar(int slot){
+    if(g_modo==MODO_CRIATIVO) return true;
+    if(slot<0||slot>=CF_INV_SLOTS) return false;
+    if(g_inv[slot].tipo==B_AR||g_inv[slot].qtd<=0) return false;
+    g_inv[slot].qtd--;
+    if(g_inv[slot].qtd<=0) g_inv[slot].tipo=B_AR;
+    return true;
+}
+
+/* ============================================================================
+   [13] NASCIMENTO E MORTE
+============================================================================ */
+
+static void Escolher_Nascimento(void){
+    int c=WORLD_COLS/4;
+    for(int tent=0;tent<80;tent++){
+        int sup=g_altura[c];
+        if(Solida(Cel(c,sup)) && Cel(c,sup-1)==B_AR && Cel(c,sup-2)==B_AR){
+            spawn_x=(float)(c*TILE+2);
+            spawn_y=(float)((sup-2)*TILE);
+            return;
+        }
+        c=(c+7)%WORLD_COLS;
+        if(c<4) c=4;
+    }
+    spawn_x=(float)(WORLD_COLS*TILE/4);
+    spawn_y=(float)((SURFACE_BASE-3)*TILE);
+}
+
+static void Nascer(void){
+    g_p.x=spawn_x;
+    g_p.y=spawn_y;
+    g_p.vx=0; g_p.vy=0;
+    g_p.w=TILE-8;
+    g_p.h=TILE+TILE/2-2;
+    g_p.face=1;
+    g_p.no_chao=false;        /* SAGRADO: nunca forcar true */
+    g_p.na_agua=false;
+    g_p.voando=(g_modo==MODO_CRIATIVO);
+    g_p.coyote=0;
+    g_p.jump_buf=JUMP_BUF_C;
+    g_p.pulando=false;
+    g_p.invenc=60;
+    g_p.vida=CFG_VIDA_MAX;
+    g_p.ar=600;
+    g_p.queda_inicio=g_p.y;
+    morte_timer=0;
+}
+
+static void Morrer(void){
+    if(morte_timer>0) return;
+    morte_timer=CFG_MORTE_FRAMES;
+    g_p.vy=-8.0f;
+    g_p.vx=0;
+    shake=12; flash=8;
+    Msg("VOLTA AO NASCIMENTO");
+}
+
+static void Machucar(int dano){
+    if(g_modo==MODO_CRIATIVO) return;
+    if(g_p.invenc>0||morte_timer>0) return;
+    g_p.vida-=dano;
+    g_p.invenc=CFG_INVENC_FRAMES;
+    flash=6; shake=4;
+    if(g_p.vida<=0){ g_p.vida=0; Morrer(); }
+}
+
+/* ============================================================================
+   [14] MOVIMENTO — fisica do Mario v4.3
+============================================================================ */
+
+static void Mover_Jogador(void){
+    float alvo=0;
+    if(k_esq) alvo-=1;
+    if(k_dir) alvo+=1;
+
+    bool voando = g_p.voando && g_modo==MODO_CRIATIVO;
+
+    /* ---- VOO LIVRE ---- */
+    if(voando){
+        float vv=k_corre?8.0f:4.2f;
+        g_p.vx=alvo*vv;
+        g_p.vy=0;
+        if(k_cima)  g_p.vy=-vv;
+        if(k_baixo) g_p.vy= vv;
+        if(alvo!=0){ g_p.face=(alvo>0)?1:-1; g_p.anim++; }
+
+        float nx=g_p.x+g_p.vx;
+        float ny=g_p.y+g_p.vy;
+        if(nx<0) nx=0;
+        if(nx>WORLD_COLS*TILE-g_p.w) nx=(float)(WORLD_COLS*TILE-g_p.w);
+        if(ny<0) ny=0;
+        if(ny>WORLD_ROWS*TILE-g_p.h) ny=(float)(WORLD_ROWS*TILE-g_p.h);
+
+        int cc,cr;
+        if(!Ret_Solido(nx,g_p.y,g_p.w,g_p.h,&cc,&cr)) g_p.x=nx;
+        if(!Ret_Solido(g_p.x,ny,g_p.w,g_p.h,&cc,&cr)) g_p.y=ny;
+
+        g_p.no_chao=false;
+        g_p.na_agua=Toca_Agua(g_p.x,g_p.y,g_p.w,g_p.h);
+        return;
+    }
+
+    /* ---- ANDAR / CAIR / NADAR ---- */
+    g_p.na_agua=Toca_Agua(g_p.x,g_p.y,g_p.w,g_p.h);
+
+    float vmax = k_corre ? ((float)CFG_DEF_VEL_CORRER/100.0f)
+                         : ((float)CFG_DEF_VEL_ANDAR/100.0f);
+    if(g_p.na_agua) vmax*=0.62f;
+
+    bool no_ar=!g_p.no_chao;
+    float acel = no_ar ? ACEL_C*0.90f : ACEL_C;
+    float grav = (float)CFG_DEF_GRAV/100.0f;
+    float queda_max=QUEDA_MAX_C;
+
+    if(g_p.na_agua){
+        grav=CFG_AGUA_GRAV;
+        queda_max=CFG_AGUA_QUEDA_MAX;
+    }
+
+    if(alvo!=0){
+        g_p.vx += alvo*acel;
+        if(g_p.vx> vmax) g_p.vx= vmax;
+        if(g_p.vx<-vmax) g_p.vx=-vmax;
+        g_p.face=(alvo>0)?1:-1;
+        g_p.anim++;
+    } else {
+        float at = no_ar ? (ATRITO_C*0.35f) : (ATRITO_C*2.4f);
+        if(g_p.na_agua) at*=1.8f;
+        if(g_p.vx>0){ g_p.vx-=at; if(g_p.vx<0) g_p.vx=0; }
+        if(g_p.vx<0){ g_p.vx+=at; if(g_p.vx>0) g_p.vx=0; }
+    }
+
+    if(g_p.no_chao) g_p.coyote=COYOTE_C;
+    else if(g_p.coyote>0) g_p.coyote--;
+    if(g_p.jump_buf>0) g_p.jump_buf--;
+
+    /* PULO — constante sagrada */
+    if(g_p.jump_buf>0 && g_p.coyote>0){
+        float forca=(fabsf_(g_p.vx)>2.8f*0.9f)?PULO_FORTE_C:PULO_FRACO_C;
+        g_p.vy=forca;
+        g_p.no_chao=false;
+        g_p.pulando=true;
+        g_p.coyote=0;
+        g_p.jump_buf=0;
+        g_p.queda_inicio=g_p.y;
+    }
+
+    if(g_p.na_agua && k_pulo){
+        g_p.vy=CFG_AGUA_IMPULSO;
+        g_p.pulando=false;
+    }
+
+    if(g_p.pulando && !k_pulo && g_p.vy<0){
+        g_p.vy*=PULO_CORTE_C;
+        g_p.pulando=false;
+    }
+    if(g_p.vy>=0) g_p.pulando=false;
+
+    g_p.vy+=grav;
+    if(g_p.vy>queda_max) g_p.vy=queda_max;
+
+    /* eixo X */
+    float nx=g_p.x+g_p.vx;
+    if(nx<0) nx=0;
+    if(nx>WORLD_COLS*TILE-g_p.w) nx=(float)(WORLD_COLS*TILE-g_p.w);
+    int cc,cr;
+    if(Ret_Solido(nx,g_p.y,g_p.w,g_p.h,&cc,&cr)){
+        if(g_p.vx>0) nx=(float)(cc*TILE-g_p.w);
+        else if(g_p.vx<0) nx=(float)((cc+1)*TILE);
+        g_p.vx=0;
+    }
+    g_p.x=nx;
+
+    /* eixo Y */
+    float ny=g_p.y+g_p.vy;
+    bool era_chao=g_p.no_chao;
+    g_p.no_chao=false;
+    if(Ret_Solido(g_p.x,ny,g_p.w,g_p.h,&cc,&cr)){
+        if(g_p.vy>0){
+            ny=(float)(cr*TILE-g_p.h);
+            g_p.no_chao=true;
+            if(!era_chao && g_modo==MODO_SOBREVIV && !g_p.na_agua){
+                float caiu=g_p.y-g_p.queda_inicio;
+                if(caiu>TILE*5){
+                    int blocos=(int)(caiu/TILE)-5;
+                    if(blocos>0) Machucar(blocos*2);
+                }
+            }
+            g_p.vy=0;
+            g_p.queda_inicio=ny;
+        } else if(g_p.vy<0){
+            ny=(float)((cr+1)*TILE);
+            g_p.vy=0;
+        }
+    } else {
+        if(g_p.vy<0) g_p.queda_inicio=ny;
+    }
+    g_p.y=ny;
+
+    /* afogamento */
+    if(g_p.na_agua && g_modo==MODO_SOBREVIV){
+        int cc2=(int)((g_p.x+g_p.w*0.5f)/TILE);
+        int rr2=(int)(g_p.y/TILE);
+        if(Cel(cc2,rr2)==B_AGUA){
+            g_p.ar--;
+            if(g_p.ar<=0){ g_p.ar=0; Machucar(2); g_p.ar=90; }
+        } else if(g_p.ar<600) g_p.ar+=4;
+    } else if(g_p.ar<600) g_p.ar+=8;
+
+    if(g_p.y>WORLD_ROWS*TILE+40) Morrer();
+}
+
+/* ============================================================================
+   [15] CURSOR E EDICAO DO MUNDO
+============================================================================ */
+
+static void Atualizar_Cursor(void){
+    int wx=cam_ix+(mouse_x-GX);
+    int wy=cam_iy+(mouse_y-GY);
+    cur_c=wx/TILE;
+    cur_r=wy/TILE;
+    cur_valido=(cur_c>=0&&cur_c<WORLD_COLS&&cur_r>=0&&cur_r<WORLD_ROWS);
+    if(!cur_valido){ cur_alcance=false; return; }
+
+    float pcx=g_p.x+g_p.w*0.5f;
+    float pcy=g_p.y+g_p.h*0.5f;
+    float bcx=(float)(cur_c*TILE+TILE/2);
+    float bcy=(float)(cur_r*TILE+TILE/2);
+    float dx=fabsf_(bcx-pcx)/(float)TILE;
+    float dy=fabsf_(bcy-pcy)/(float)TILE;
+    float dist=(dx>dy)?dx:dy;
+    cur_alcance=(dist<=(float)CF_ALCANCE);
+}
+
+static void Escavar_Reset(void){
+    esc_c=-1; esc_r=-1; esc_prog=0; esc_total=0;
+}
+
+static void Partir_Bloco(int c,int r){
+    int t=Cel(c,r);
+    if(t==B_AR||t==B_BEDROCK) return;
+    if(!g_blocos[t].recolhivel) return;
+
+    Set(c,r,B_AR);
+    luz_suja=true;
+    blocos_partidos++;
+
+    int prof=r-g_altura[c];
+    if(prof>prof_max) prof_max=prof;
+
+    if(g_modo==MODO_SOBREVIV) Inv_Add(t,1);
+
+    Spawn_Parts(GX+(float)(c*TILE+TILE/2)-(float)cam_ix,
+                GY+(float)(r*TILE+TILE/2)-(float)cam_iy,
+                g_blocos[t].cor,8);
+    shake=2;
+}
+
+static void Update_Escavacao(void){
+    if(!mouse_esq || !cur_valido || !cur_alcance){ Escavar_Reset(); return; }
+    int t=Cel(cur_c,cur_r);
+    if(t==B_AR||t==B_BEDROCK){ Escavar_Reset(); return; }
+
+    if(cur_c!=esc_c||cur_r!=esc_r){
+        esc_c=cur_c; esc_r=cur_r; esc_prog=0;
+        esc_total=g_blocos[t].dureza;
+        if(esc_total<CF_DUREZA_MIN) esc_total=CF_DUREZA_MIN;
+        if(g_modo==MODO_CRIATIVO) esc_total=3;
+    }
+
+    esc_prog++;
+    if(esc_prog>=esc_total){
+        Partir_Bloco(esc_c,esc_r);
+        Escavar_Reset();
+        acao_feita=true;      /* nao escava outra vez nesta pressao */
+        acao_cool=8;
+    }
+}
+
+static bool Pode_Colocar(int c,int r){
+    if(c<0||c>=WORLD_COLS||r<0||r>=WORLD_ROWS) return false;
+    int t=Cel(c,r);
+    if(t!=B_AR && t!=B_AGUA) return false;
+    float bx=(float)(c*TILE), by=(float)(r*TILE);
+    if(bx < g_p.x+g_p.w && bx+TILE > g_p.x &&
+       by < g_p.y+g_p.h && by+TILE > g_p.y) return false;
+    return true;
+}
+
+static void Colocar_Bloco(void){
+    if(!cur_valido||!cur_alcance) return;
+    if(!Pode_Colocar(cur_c,cur_r)) return;
+    int t=g_inv[g_slot].tipo;
+    if(t==B_AR) return;
+    if(!Inv_Gastar(g_slot)) return;
+
+    Set(cur_c,cur_r,t);
+    luz_suja=true;
+    blocos_postos++;
+    Spawn_Parts(GX+(float)(cur_c*TILE+TILE/2)-(float)cam_ix,
+                GY+(float)(cur_r*TILE+TILE/2)-(float)cam_iy,
+                g_blocos[t].cor_luz,5);
+}
+
+/* ============================================================================
+   [16] CAMARA, MODOS E UPDATE
+============================================================================ */
+
+static void Atualizar_Camara(void){
+    float alvo_x=g_p.x+g_p.w*0.5f-(float)GW*0.5f;
+    float alvo_y=g_p.y+g_p.h*0.5f-(float)GH*0.5f;
+
+    float mx=(float)(WORLD_COLS*TILE-GW);
+    float my=(float)(WORLD_ROWS*TILE-GH);
+    if(alvo_x<0)alvo_x=0; if(alvo_x>mx)alvo_x=mx;
+    if(alvo_y<0)alvo_y=0; if(alvo_y>my)alvo_y=my;
+
+    float k=g_p.voando?0.28f:0.20f;
+    cam_x+=(alvo_x-cam_x)*k;
+    cam_y+=(alvo_y-cam_y)*k;
+    if(cam_x<0)cam_x=0; if(cam_x>mx)cam_x=mx;
+    if(cam_y<0)cam_y=0; if(cam_y>my)cam_y=my;
+    cam_ix=(int)(cam_x+0.5f);      /* <<< acrescentar */
+    cam_iy=(int)(cam_y+0.5f);      /* <<< acrescentar */
+}
+
+static void Alternar_Modo(void){
+    if(g_modo==MODO_CRIATIVO){
+        g_modo=MODO_SOBREVIV;
+        g_p.voando=false;
+        g_p.vida=CFG_VIDA_MAX;
+        Inv_Limpar();
+        Inv_Add(B_TIJOLO,32);
+        Inv_Add(B_TOCHA,8);
+        Msg("MODO SOBREVIVENCIA");
+    } else {
+        g_modo=MODO_CRIATIVO;
+        g_p.vida=CFG_VIDA_MAX;
+        Inv_Criativo();
+        Msg("MODO CRIATIVO — F para voar");
+    }
+}
+
+static void Update_Game(void){
+    tick++;
+    if(colocar_cool>0) colocar_cool--;   /* primeira */
+    if(acao_cool>0) acao_cool--;
+    if(msg_timer>0) msg_timer--;
+    if(shake>0) shake--;
+    if(flash>0) flash--;
+    dia_timer++;
+    if(dia_timer>=CFG_DIA_FRAMES) dia_timer=0;
+
+    Update_Atmosfera();
+    Update_Parts();
+
+    if(pausado) return;
+
+    if(morte_timer>0){
+        morte_timer--;
+        g_p.vy+=0.4f;
+        g_p.y+=g_p.vy;
+        if(morte_timer==0){
+            Nascer();
+            Msg("CONTINUA A CONSTRUIR");
+        }
+        Atualizar_Camara();
+        return;
+    }
+
+    if(g_p.invenc>0) g_p.invenc--;
+
+    Mover_Jogador();
+    Atualizar_Camara();      /* PRIMEIRO a camara */
+    Atualizar_Rato();        /* depois a posicao do rato */
+    Atualizar_Cursor();      /* agora com o cam_x correcto */
+    Update_Escavacao();
+}
+
+/* ============================================================================
+   [17] SPRITES — JOGADOR E CURSOR
+============================================================================ */
+
+static void Draw_Jogador(int px,int py){
+    if(g_p.invenc>0 && (tick/3)%2==0) return;
+
+    uint32_t pele   = 0xE8B088;
+    uint32_t cabelo = 0x3C2818;
+    uint32_t camisa = (g_modo==MODO_CRIATIVO)?0x40A8D8:0x4CAF50;
+    uint32_t calca  = 0x38507C;
+    uint32_t sapato = 0x4C3420;
+
+    bool andando=(fabsf_(g_p.vx)>0.4f && g_p.no_chao);
+    bool no_ar=!g_p.no_chao && !g_p.voando;
+    int passo=(g_p.anim/5)%2;
+    int fx=g_p.face;
+    int bx=px, by=py;
+
+    if(g_p.no_chao) ArenaRect(bx+1,by+g_p.h,g_p.w-2,2,0x101418);
+
+    /* cabeca */
+    ArenaRect(bx+2,by,12,10,pele);
+    ArenaRect(bx+2,by,12,3,cabelo);
+    ArenaRect(bx+1,by+1,2,5,cabelo);
+    ArenaRect(bx+13,by+1,2,5,cabelo);
+    if(fx>0){
+        ArenaRect(bx+7,by+5,2,2,0xFFFFFF);
+        ArenaRect(bx+11,by+5,2,2,0xFFFFFF);
+        ArenaRect(bx+8,by+5,1,2,0x203040);
+        ArenaRect(bx+12,by+5,1,2,0x203040);
+    } else {
+        ArenaRect(bx+3,by+5,2,2,0xFFFFFF);
+        ArenaRect(bx+7,by+5,2,2,0xFFFFFF);
+        ArenaRect(bx+3,by+5,1,2,0x203040);
+        ArenaRect(bx+7,by+5,1,2,0x203040);
+    }
+    ArenaRect(bx+5,by+8,6,1,Shade(pele,-40));
+
+    /* corpo */
+    ArenaRect(bx+2,by+10,12,12,camisa);
+    ArenaRect(bx+2,by+10,12,2,Shade(camisa,30));
+    ArenaRect(bx+2,by+20,12,2,Shade(camisa,-30));
+
+    /* bracos */
+    if(no_ar || g_p.voando){
+        ArenaRect(bx-1,by+9,3,9,pele);
+        ArenaRect(bx+14,by+9,3,9,pele);
+    } else if(andando&&passo){
+        ArenaRect(bx-1,by+11,3,9,pele);
+        ArenaRect(bx+14,by+13,3,9,pele);
+    } else {
+        ArenaRect(bx-1,by+12,3,9,pele);
+        ArenaRect(bx+14,by+12,3,9,pele);
+    }
+
+    /* pernas */
+    if(no_ar){
+        ArenaRect(bx+2,by+22,5,9,calca);
+        ArenaRect(bx+9,by+21,5,9,calca);
+        ArenaRect(bx+1,by+30,6,3,sapato);
+        ArenaRect(bx+9,by+29,6,3,sapato);
+    } else if(andando&&passo){
+        ArenaRect(bx+1,by+22,5,9,calca);
+        ArenaRect(bx+10,by+22,5,8,calca);
+        ArenaRect(bx,by+30,6,3,sapato);
+        ArenaRect(bx+10,by+29,6,3,sapato);
+    } else {
+        ArenaRect(bx+2,by+22,5,9,calca);
+        ArenaRect(bx+9,by+22,5,9,calca);
+        ArenaRect(bx+1,by+30,6,3,sapato);
+        ArenaRect(bx+9,by+30,6,3,sapato);
+    }
+
+    /* ---- ferramenta na mao ----
+       Picareta improvisada: cabo castanho e cabeca da cor do bloco
+       activo. Oscila quando estamos a escavar, para dar feedback. */
+    {
+        int mx = (fx>0) ? bx+15 : bx-4;
+        int my = by+14;
+        bool batendo = (esc_prog>0);
+        int giro = batendo ? ((tick/3)%3)-1 : 0;
+        my += giro*2;
+
+        /* cabo */
+        ArenaRect(mx,my,2,9,0x7C5830);
+        ArenaRect(mx,my,1,9,0x9C7040);
+        /* cabeca: cor do bloco seleccionado, ou cinza de pedra */
+        uint32_t fc = (g_inv[g_slot].tipo!=B_AR)
+                    ? g_blocos[g_inv[g_slot].tipo].cor : 0x9CA4AC;
+        ArenaRect(mx-2,my-3,6,4,fc);
+        ArenaRect(mx-2,my-3,6,1,Shade(fc,40));
+        ArenaRect(mx-2,my,6,1,Shade(fc,-40));
+    }
+
+    if(g_p.voando && (tick/8)%2==0)
+        Borda(bx-3,by-2,g_p.w+6,g_p.h+4,0x40A8D8);
+}
+
+static void Draw_Cursor(void){
+    if(!cur_valido) return;
+    int px=GX+(cur_c*TILE-cam_ix);
+    int py=GY+(cur_r*TILE-cam_iy);
+    if(px<GX-TILE||px>GX+GW||py<GY-TILE||py>GY+GH) return;
+
+    if(cur_alcance){
+        /* ao alcance: moldura branca dupla com cantos dourados */
+        Borda(px,py,TILE,TILE,0xFFFFFF);
+        Borda(px+1,py+1,TILE-2,TILE-2,0xA0B0C0);
+        ArenaRect(px,py,4,2,0xFFD040);
+        ArenaRect(px,py,2,4,0xFFD040);
+        ArenaRect(px+TILE-4,py,4,2,0xFFD040);
+        ArenaRect(px+TILE-2,py,2,4,0xFFD040);
+    } else {
+        /* fora de alcance: cinzento fino e cruz pequena */
+        Borda(px,py,TILE,TILE,0x505860);
+        ArenaRect(px+TILE/2-3,py+TILE/2,7,1,0x606870);
+        ArenaRect(px+TILE/2,py+TILE/2-3,1,7,0x606870);
+    }
+
+    /* progresso da escavacao: rachaduras + barra */
+    if(esc_c==cur_c && esc_r==cur_r && esc_total>0){
+        int pct=esc_prog*100/esc_total;
+        int n=pct/20;
+        for(int k=0;k<n;k++){
+            int ox=3+k*4;
+            ArenaRect(px+ox,py+3,1,TILE-6,0x202020);
+            ArenaRect(px+ox+1,py+6+k*2,1,6,0x303030);
+        }
+        ArenaRect(px,py+TILE-2,(TILE*pct)/100,2,0xFFD040);
+    }
+
+    /* previsualizacao do bloco a colocar, se a celula esta vazia */
+    int t=Cel(cur_c,cur_r);
+    if((t==B_AR||t==B_AGUA) && cur_alcance && g_inv[g_slot].tipo!=B_AR){
+        uint32_t pc=g_blocos[g_inv[g_slot].tipo].cor;
+        ArenaRect(px+2,py+2,TILE-4,TILE-4,Mistura(pc,0x000000,55));
+    }
+}
+
+/* ============================================================================
+   [18] RENDER — CEU
+============================================================================ */
+
+static void Draw_Nuvem(int bx,int by,int w,uint32_t cor,uint32_t sombra,int tipo){
+    if(bx+w<GX||bx>GX+GW) return;
+    int h=w*30/100; if(h<5)h=5;
+    #define NB(x,y,ww,hh,c) ArenaRect((x),(y),(ww),(hh),(c))
+    if(tipo==0){
+        NB(bx,by+h*55/100,w,h*45/100,cor);
+        NB(bx+w*12/100,by+h*25/100,w*32/100,h*45/100,cor);
+        NB(bx+w*48/100,by,w*36/100,h*70/100,cor);
+        NB(bx+w*6/100,by+h*88/100,w*88/100,h*14/100,sombra);
+    } else if(tipo==1){
+        NB(bx,by+h*50/100,w,h*50/100,cor);
+        NB(bx+w*8/100,by+h*20/100,w*24/100,h*45/100,cor);
+        NB(bx+w*36/100,by,w*28/100,h*65/100,cor);
+        NB(bx+w*66/100,by+h*22/100,w*26/100,h*45/100,cor);
+        NB(bx+w*5/100,by+h*90/100,w*90/100,h*12/100,sombra);
+    } else {
+        NB(bx,by+h*45/100,w,h*55/100,cor);
+        NB(bx+w*22/100,by,w*52/100,h*65/100,cor);
+        NB(bx+w*10/100,by+h*88/100,w*80/100,h*14/100,sombra);
+    }
+    #undef NB
+}
+
+static void Draw_Ceu(void){
+    const Bioma* B=&g_biomas[Bioma_Em((cam_ix/TILE)+VIEW_COLS/2)];
+    int lg=Luz_Global();
+
+    uint32_t topo=Mistura(0x060810,B->ceu_topo,lg);
+    uint32_t base=Mistura(0x101828,B->ceu_base,lg);
+
+    for(int i=0;i<10;i++){
+        int fh=GH/10, fy=GY+i*fh;
+        if(i==9) fh=GH-9*(GH/10);
+        graphics_fill_rect(GX,fy,GW,fh,Mistura(topo,base,i*100/9));
+    }
+
+    if(lg<55){
+        int op=(55-lg)*100/55;
+        for(int i=0;i<g_n_est;i++){
+            int b=g_est[i].brilho+(int)(msin((float)g_est[i].fase*2.0f*M_PI_F/240.0f)*30.0f);
+            b=b*op/100;
+            if(b<12) continue;
+            uint32_t ec=Mistura(base,0xFFFFFF,b);
+            int px=GX+(int)g_est[i].x, py=GY+(int)g_est[i].y;
+            if(px<GX||px>=GX+GW||py<GY||py>=GY+GH) continue;
+            graphics_fill_rect(px,py,(b>70)?2:1,(b>70)?2:1,ec);
+        }
+    }
+
+    {
+        float f=Frac_Dia();
+        float ang=(f-0.25f)*2.0f*M_PI_F;
+        int cx=GX+GW/2+(int)(mcos(ang)*(float)(GW*0.42f));
+        int cy=GY+GH*0.42f-(int)(msin(ang)*(float)(GH*0.34f));
+        bool dia=(f>0.25f && f<0.75f);
+        uint32_t nucleo=dia?0xFFF4C0:0xE8E8DC;
+        int raio=dia?22:16;
+        if(cx>GX-30&&cx<GX+GW+30&&cy>GY-30&&cy<GY+GH){
+            for(int yy=-raio;yy<=raio;yy++){
+                int dy=yy<0?-yy:yy;
+                int hw=raio-(dy*dy*raio)/(raio*raio);
+                if(hw<1) continue;
+                ArenaRect(cx-hw,cy+yy,hw*2,1,nucleo);
+            }
+            if(!dia){
+                ArenaRect(cx-4,cy-3,5,4,0xC8C8BC);
+                ArenaRect(cx+3,cy+2,4,3,0xD0D0C4);
+            }
+        }
+    }
+
+    for(int i=0;i<g_n_nuv;i++){
+        uint32_t nc=Mistura(Mistura(0x303848,B->nuvem,lg),base,25);
+        Draw_Nuvem(GX+(int)g_nuv[i].x,GY+(int)g_nuv[i].y,
+                   (int)g_nuv[i].w,nc,Mistura(nc,base,45),g_nuv[i].tipo);
+    }
+
+    {
+        int off=(int)(cam_ix*0.35f);
+        uint32_t mc=Mistura(Shade(B->montanha,-20),base,40);
+        for(int k=0;k<8;k++){
+            int bx=GX+((k*280-off)%(GW+300));
+            if(bx<GX-150) bx+=GW+300;
+            int degraus=8;
+            for(int s=0;s<degraus;s++){
+                int w=26+((140-26)*s)/(degraus-1);
+                int dx=(140-w)/2;
+                int yy=GY+GH*0.62f-(degraus-s)*11;
+                if(yy<GY) continue;
+                ArenaRect(bx+dx,yy,w,11,(s==0)?Shade(mc,16):Shade(mc,-s*3));
+            }
+        }
+    }
+}
+
+/* ============================================================================
+   [19] RENDER — BLOCOS
+============================================================================ */
+
+static uint32_t Cor_Com_Luz(uint32_t c,int luz){
+    int pct=22+(luz*78)/15;
+    return Mistura(0x080A10,c,pct);
+}
+
+static void Draw_Bloco(int t,int px,int py,int c,int r,int luz){
+    const TipoBloco* TB=&g_blocos[t];
+    uint32_t base=Cor_Com_Luz(TB->cor,luz);
+    uint32_t cl  =Cor_Com_Luz(TB->cor_luz,luz);
+    uint32_t sm  =Cor_Com_Luz(TB->cor_sombra,luz);
+    unsigned h=hash2((uint32_t)c,(uint32_t)r,0x1234u);
+
+    switch(TB->textura){
+
+    case 1:
+        graphics_fill_rect(px,py,TILE,TILE,Cor_Com_Luz(g_blocos[B_TERRA].cor,luz));
+        graphics_fill_rect(px,py,TILE,6,base);
+        graphics_fill_rect(px,py,TILE,2,cl);
+        graphics_fill_rect(px,py+5,TILE,1,sm);
+        for(int k=0;k<3;k++){
+            int ox=(int)((h>>(k*4))&7);
+            int tx=px+3+k*7+(ox%3);
+            if(tx+2<=px+TILE) graphics_fill_rect(tx,py-2,2,2,cl);
+        }
+        if(g_biomas[Bioma_Em(c)].neve){
+            graphics_fill_rect(px,py,TILE,4,Cor_Com_Luz(0xF0F8FF,luz));
+            graphics_fill_rect(px,py,TILE,1,Cor_Com_Luz(0xFFFFFF,luz));
+        }
+        break;
+
+    case 2:
+        graphics_fill_rect(px,py,TILE,TILE,base);
+        graphics_fill_rect(px,py,TILE,2,cl);
+        graphics_fill_rect(px,py+TILE-2,TILE,2,sm);
+        for(int k=0;k<4;k++){
+            int ox=(int)((h>>(k*4))&0xF);
+            int oy=(int)((h>>(k*3+2))&0xF);
+            graphics_fill_rect(px+3+ox,py+4+oy,3,2,Shade(base,-14));
+        }
+        break;
+
+    case 3:
+        graphics_fill_rect(px,py,TILE,TILE,base);
+        graphics_fill_rect(px,py,TILE,2,cl);
+        graphics_fill_rect(px,py+TILE-2,TILE,2,sm);
+        graphics_fill_rect(px+3,py+4,8,6,Shade(base,-16));
+        graphics_fill_rect(px+14,py+13,7,6,Shade(base,-12));
+        graphics_fill_rect(px+5,py+16,5,4,Shade(base,10));
+        break;
+
+    case 4:
+        graphics_fill_rect(px,py,TILE,TILE,base);
+        graphics_fill_rect(px,py,TILE,2,cl);
+        graphics_fill_rect(px,py+TILE-2,TILE,2,sm);
+        for(int k=0;k<6;k++){
+            int ox=(int)((h>>(k*3))&0xF);
+            int oy=(int)((h>>(k*2+1))&0xF);
+            graphics_fill_rect(px+2+ox,py+3+oy,1,1,Shade(base,-20));
+        }
+        break;
+
+    case 5:
+        graphics_fill_rect(px,py,TILE,TILE,base);
+        graphics_fill_rect(px+2,py,3,TILE,cl);
+        graphics_fill_rect(px+TILE-5,py,3,TILE,sm);
+        graphics_fill_rect(px+9,py,2,TILE,Shade(base,-18));
+        graphics_fill_rect(px+15,py,1,TILE,Shade(base,-10));
+        break;
+
+    case 6:
+        graphics_fill_rect(px+1,py+1,TILE-2,TILE-2,base);
+        for(int k=0;k<5;k++){
+            int ox=(int)((h>>(k*3))&0xF);
+            int oy=(int)((h>>(k*2+3))&0xF);
+            graphics_fill_rect(px+2+ox,py+2+oy,4,3,Shade(base,(k%2)?18:-16));
+        }
+        break;
+
+    case 7: {
+        int onda=(int)(msin((float)tick*0.05f+(float)c*0.4f)*2.0f);
+        graphics_fill_rect(px,py,TILE,TILE,base);
+        graphics_fill_rect(px,py+2+onda,TILE,2,cl);
+        graphics_fill_rect(px,py+TILE-4,TILE,2,sm);
+        if((h&7)==0) graphics_fill_rect(px+6,py+8+onda,6,1,Shade(cl,30));
+        break; }
+
+    case 8:
+        Draw_Bloco(B_PEDRA,px,py,c,r,luz);
+        graphics_fill_rect(px+4,py+5,7,6,Cor_Com_Luz(0x181C20,luz));
+        graphics_fill_rect(px+14,py+14,6,5,Cor_Com_Luz(0x202428,luz));
+        graphics_fill_rect(px+6,py+16,4,3,Cor_Com_Luz(0x181C20,luz));
+        break;
+
+    case 9:
+        Draw_Bloco(B_PEDRA,px,py,c,r,luz);
+        graphics_fill_rect(px+4,py+5,7,6,Cor_Com_Luz(0xC09878,luz));
+        graphics_fill_rect(px+5,py+6,4,3,Cor_Com_Luz(0xE0B898,luz));
+        graphics_fill_rect(px+14,py+14,6,5,Cor_Com_Luz(0xB08868,luz));
+        break;
+
+    case 10:
+        Draw_Bloco(B_PEDRA,px,py,c,r,luz);
+        graphics_fill_rect(px+4,py+5,7,6,Cor_Com_Luz(0xF0C848,luz));
+        graphics_fill_rect(px+5,py+6,4,3,Cor_Com_Luz(0xFFF080,luz));
+        graphics_fill_rect(px+14,py+14,6,5,Cor_Com_Luz(0xD8B030,luz));
+        break;
+
+    case 11: {
+        Draw_Bloco(B_PEDRA,px,py,c,r,luz);
+        int pulso=(tick/14)%3;
+        uint32_t dc=(pulso==0)?0x60E8E0:(pulso==1)?0x90FFF8:0x40C8C0;
+        graphics_fill_rect(px+5,py+5,6,6,Cor_Com_Luz(dc,luz));
+        graphics_fill_rect(px+6,py+6,3,3,Cor_Com_Luz(0xD0FFFF,luz));
+        graphics_fill_rect(px+14,py+14,6,6,Cor_Com_Luz(dc,luz));
+        break; }
+
+    case 12:
+        graphics_fill_rect(px,py,TILE,TILE,base);
+        graphics_fill_rect(px,py,TILE,2,cl);
+        graphics_fill_rect(px,py+11,TILE,1,sm);
+        graphics_fill_rect(px,py+TILE-2,TILE,2,sm);
+        graphics_fill_rect(px+11,py+2,1,9,sm);
+        graphics_fill_rect(px+5,py+12,1,10,sm);
+        graphics_fill_rect(px+17,py+12,1,10,sm);
+        break;
+
+    case 13: {
+        graphics_fill_rect(px+TILE/2-2,py+8,4,TILE-8,Cor_Com_Luz(0x7C5830,luz));
+        int f=(tick/5)%3;
+        uint32_t fc=(f==0)?0xFFE080:(f==1)?0xFFC040:0xFF9020;
+        graphics_fill_rect(px+TILE/2-3,py+3,6,6,fc);
+        graphics_fill_rect(px+TILE/2-2,py+4,4,3,0xFFFFC0);
+        break; }
+
+    case 14:
+        graphics_fill_rect(px,py,TILE,TILE,base);
+        for(int k=0;k<5;k++){
+            int ox=(int)((h>>(k*3))&0xF);
+            int oy=(int)((h>>(k*2+2))&0xF);
+            graphics_fill_rect(px+2+ox,py+2+oy,5,4,Shade(base,(k%2)?12:-10));
+        }
+        break;
+
+    case 15:
+        graphics_fill_rect(px,py,TILE,TILE,Mistura(base,0x000000,60));
+        Borda(px,py,TILE,TILE,cl);
+        graphics_fill_rect(px+3,py+3,6,1,cl);
+        graphics_fill_rect(px+3,py+3,1,6,cl);
+        break;
+
+    default:
+        graphics_fill_rect(px,py,TILE,TILE,base);
+        break;
+    }
+}
+
+/* ============================================================================
+   [20] RENDER — CENARIO
+============================================================================ */
+
+static void Render_Cenario(void){
+    int sx=0,sy=0;
+    if(shake>0){
+        sx=(int)((frand()-0.5f)*(float)shake*0.6f);
+        sy=(int)((frand()-0.5f)*(float)shake*0.6f);
+    }
+
+    Draw_Ceu();
+    if(luz_suja) Recalcular_Luz();
+
+    int c0=(cam_ix/TILE)-1;
+    int c1=c0+VIEW_COLS+3;
+    int r0=(cam_iy/TILE)-1;
+    int r1=r0+VIEW_ROWS+3;
+    if(c0<0)c0=0; if(c1>WORLD_COLS)c1=WORLD_COLS;
+    if(r0<0)r0=0; if(r1>WORLD_ROWS)r1=WORLD_ROWS;
+
+    for(int r=r0;r<r1;r++)
+        for(int c=c0;c<c1;c++){
+            int t=g_tipo[r][c];
+            if(t==B_AR) continue;
+            int px=GX+(c*TILE-cam_ix)+sx;
+            int py=GY+(r*TILE-cam_iy)+sy;
+            if(px<GX-TILE||px>GX+GW) continue;
+            if(py<GY-TILE||py>GY+GH) continue;
+            Draw_Bloco(t,px,py,c,r,g_luz[r][c]);
+        }
+
+    /* escuridao subterranea */
+    for(int r=r0;r<r1;r++)
+        for(int c=c0;c<c1;c++){
+            if(g_tipo[r][c]!=B_AR) continue;
+            if(r<=g_altura[c]) continue;
+            int l=g_luz[r][c];
+            if(l>=12) continue;
+            int px=GX+(c*TILE-cam_ix)+sx;
+            int py=GY+(r*TILE-cam_iy)+sy;
+            if(px<GX-TILE||px>GX+GW) continue;
+            if(py<GY-TILE||py>GY+GH) continue;
+            int pct=100-(l*100/15);
+            ArenaRect(px,py,TILE,TILE,Mistura(0x000000,0x0A0C14,pct/3));
+        }
+
+    Draw_Cursor();
+
+    if(morte_timer==0 || (tick/4)%2==0)
+        Draw_Jogador(GX+((int)g_p.x-cam_ix)+sx, GY+((int)g_p.y-cam_iy)+sy);
+
+    for(int i=0;i<CF_MAX_PARTS;i++){
+        PartC* p=&g_parts[i];
+        if(p->vida<=0) continue;
+        int sz=p->vida>10?3:2;
+        ArenaRect((int)p->x+sx,(int)p->y+sy,sz,sz,p->cor);
+    }
+
+    if(flash>0){
+        uint32_t fc=(flash%2)?0xFF4040:0xFF8080;
+        Borda(GX,GY,GW,GH,fc);
+    }
+
+    Borda(GX-2,GY-2,GW+4,GH+4,0x506890);
+    Borda(GX-1,GY-1,GW+2,GH+2,0x283848);
+}
+
+/* ============================================================================
+   [21] BARRA DE INVENTARIO
+============================================================================ */
+
+static void Render_Inventario(void){
+    int lw=CF_INV_SLOTS*28+8;
+    int lx=GX+(GW-lw)/2;
+    int ly=GY+GH-38;
+
+    graphics_fill_rect(lx,ly,lw,34,0x101820);
+    Borda(lx,ly,lw,34,0x405060);
+
+    for(int i=0;i<CF_INV_SLOTS;i++){
+        int sx=lx+4+i*28;
+        bool sel=(i==g_slot);
+        graphics_fill_rect(sx,ly+4,24,24,sel?0x283848:0x182028);
+        Borda(sx,ly+4,24,24,sel?0xFFFFFF:0x384048);
+
+        int t=g_inv[i].tipo;
+        if(t!=B_AR){
+            graphics_fill_rect(sx+4,ly+8,16,16,g_blocos[t].cor);
+            Borda(sx+4,ly+8,16,16,Shade(g_blocos[t].cor,-40));
+            if(g_modo==MODO_SOBREVIV){
+                char nb[8]; nb[0]='\0';
+                num_cat(nb,sizeof(nb),g_inv[i].qtd);
+                sys_draw_string(sx+20-(int)strlen(nb)*8,ly+22,nb,0xFFFFFF,1);
+            }
+        }
+        /* numero do slot */
+        char ns[2]; ns[0]=(char)('1'+i); ns[1]='\0';
+        sys_draw_string(sx+1,ly+5,ns,sel?0xFFD040:0x506070,1);
+    }
+
+    /* nome do bloco activo por cima */
+    if(g_inv[g_slot].tipo!=B_AR){
+        const char* nm=g_blocos[g_inv[g_slot].tipo].nome;
+        int tw=(int)strlen(nm)*8;
+        int tx=GX+(GW-tw)/2;
+        graphics_fill_rect(tx-6,ly-18,tw+12,15,0x0A1018);
+        sys_draw_string(tx,ly-15,nm,0xE0F0FF,1);
+    }
+}
+
+/* ============================================================================
+   [22] PAINEL
+============================================================================ */
+
+static void Render_Painel(void){
+    graphics_fill_rect(PX,PY,PW,GH,0x101828);
+    Borda(PX,PY,PW,GH,0x405070);
+
+    int y=PY+10;
+    char b[80];
+
+    sys_draw_string(PX+12,y,"LBF CRAFT",0x4CAF50,1); y+=13;
+    sys_draw_string(PX+12,y,"versao " CFG_VERSAO,0x607090,1); y+=18;
+
+    /* modo */
+    sys_draw_string(PX+12,y,"MODO",0x8090A0,1); y+=11;
+    sys_draw_string(PX+12,y,
+        g_modo==MODO_CRIATIVO?"CRIATIVO":"SOBREVIVENCIA",
+        g_modo==MODO_CRIATIVO?0x40A8D8:0x4CAF50,1); y+=12;
+
+    if(g_modo==MODO_CRIATIVO){
+        sys_draw_string(PX+12,y,g_p.voando?"VOANDO":"ANDANDO",0x90A0B0,1);
+        y+=14;
+    } else {
+        int nc=(g_p.vida+1)/2;
+        for(int i=0;i<10;i++){
+            int hx=PX+12+i*13;
+            uint32_t hc=(i<nc)?0xE04050:0x303840;
+            graphics_fill_rect(hx,y+1,4,3,hc);
+            graphics_fill_rect(hx+5,y+1,4,3,hc);
+            graphics_fill_rect(hx,y+3,9,3,hc);
+            graphics_fill_rect(hx+2,y+6,5,2,hc);
+        }
+        y+=14;
+        /* folego */
+        if(g_p.na_agua){
+            int nb=g_p.ar*10/600;
+            for(int i=0;i<10;i++){
+                int hx=PX+12+i*13;
+                graphics_fill_rect(hx,y,8,6,(i<nb)?0x40A0E0:0x203040);
+            }
+            y+=12;
+        }
+    }
+    y+=4;
+
+    /* bioma e posicao */
+    int bc=(int)(g_p.x/TILE);
+    sys_draw_string(PX+12,y,"BIOMA",0x8090A0,1); y+=11;
+    sys_draw_string(PX+12,y,g_biomas[Bioma_Em(bc)].nome,0x60C0E0,1); y+=16;
+
+    sys_draw_string(PX+12,y,"POSICAO",0x8090A0,1); y+=11;
+    b[0]='\0';
+    s_copy(b,sizeof(b),"X "); num_cat(b,sizeof(b),(int)(g_p.x/TILE));
+    s_cat(b,sizeof(b),"  Y "); num_cat(b,sizeof(b),(int)(g_p.y/TILE));
+    sys_draw_string(PX+12,y,b,0xFFFFFF,1); y+=12;
+    {
+        int c=bc; if(c<0)c=0; if(c>=WORLD_COLS)c=WORLD_COLS-1;
+        int prof=(int)(g_p.y/TILE)-g_altura[c];
+        b[0]='\0';
+        s_copy(b,sizeof(b),prof>0?"prof ":"altura ");
+        num_cat(b,sizeof(b),prof>0?prof:-prof);
+        sys_draw_string(PX+12,y,b,0x8090C0,1); y+=16;
+    }
+
+    /* hora */
+    sys_draw_string(PX+12,y,"HORA",0x8090A0,1); y+=11;
+    {
+        int lg=Luz_Global();
+        const char* hn=(lg>85)?"DIA":(lg>45)?"CREPUSCULO":"NOITE";
+        uint32_t hc=(lg>85)?0xFFD040:(lg>45)?0xFF9040:0x6080C0;
+        sys_draw_string(PX+12,y,hn,hc,1);
+        graphics_fill_rect(PX+12,y+12,PW-24,4,0x203040);
+        int w=(int)(((uint64_t)(PW-24)*dia_timer)/CFG_DIA_FRAMES);
+        graphics_fill_rect(PX+12,y+12,w,4,hc);
+        y+=22;
+    }
+
+    /* estatisticas */
+    sys_draw_string(PX+12,y,"ESTATISTICAS",0x8090A0,1); y+=11;
+    b[0]='\0'; s_copy(b,sizeof(b),"partidos "); num_cat(b,sizeof(b),blocos_partidos);
+    sys_draw_string(PX+12,y,b,0xC08050,1); y+=11;
+    b[0]='\0'; s_copy(b,sizeof(b),"postos "); num_cat(b,sizeof(b),blocos_postos);
+    sys_draw_string(PX+12,y,b,0x50A060,1); y+=11;
+    b[0]='\0'; s_copy(b,sizeof(b),"prof max "); num_cat(b,sizeof(b),prof_max);
+    sys_draw_string(PX+12,y,b,0x8090C0,1); y+=16;
+
+    /* controlos */
+    sys_draw_string(PX+12,y,"CONTROLOS",0x8090A0,1); y+=12;
+    sys_draw_string(PX+12,y,"A/D    andar",0x607080,1); y+=11;
+    sys_draw_string(PX+12,y,"ESPACO pular/nadar",0x607080,1); y+=11;
+    sys_draw_string(PX+12,y,"SHIFT  correr",0x607080,1); y+=11;
+    sys_draw_string(PX+12,y,"rato   apontar bloco",0x607080,1); y+=11;
+    sys_draw_string(PX+12,y,"clique partir/colocar",0x607080,1); y+=11;
+    sys_draw_string(PX+12,y,"Q/E 1-9  escolher",0x607080,1); y+=11;
+    sys_draw_string(PX+12,y,"F voar   G modo",0xE0C060,1); y+=11;
+    sys_draw_string(PX+12,y,"N mundo  P pausa",0x607080,1); y+=11;
+    sys_draw_string(PX+12,y,"ESC    sair",0x607080,1);
+}
+
+/* ============================================================================
+   [23] RENDER DO JOGO
+============================================================================ */
+
+static void Render_Game(void){
+    Render_Cenario();
+    Render_Inventario();
+
+    if(msg_timer>0){
+        int tw=(int)strlen(msg)*8;
+        int mx=GX+(GW-tw)/2;
+        graphics_fill_rect(mx-8,GY+8,tw+16,16,0x000000);
+        sys_draw_string(mx,GY+12,msg,0xFFD700,1);
+    }
+
+    if(pausado){
+        int cx=GX+GW/2, cy=GY+GH/2;
+        graphics_fill_rect(cx-110,cy-30,220,60,0x102040);
+        Borda(cx-110,cy-30,220,60,0x4080D0);
+        sys_draw_string(cx-28,cy-16,"PAUSADO",0xFFFFFF,1);
+        sys_draw_string(cx-72,cy+6,"P para continuar",0xFFD700,1);
+    }
+
+    if(morte_timer>0){
+        int cx=GX+GW/2, cy=GY+GH/2;
+        graphics_fill_rect(cx-120,cy-24,240,48,0x301018);
+        Borda(cx-120,cy-24,240,48,0xA03040);
+        sys_draw_string(cx-88,cy-8,"A VOLTER AO INICIO...",0xFFFFFF,1);
+    }
+
+    Render_Painel();
+}
+
+static void Flush(void){
+    if(my_app_slot<0||!MyApp.MainWindow) return;
+    gui_draw_form((TForm*)MyApp.MainWindow);
+    gui_render_form((TForm*)MyApp.MainWindow);
+    Render_Game();
+    OS_IPC_FlipBuffers(my_app_slot,WIN_W,WIN_H);
+}
+
+/* ============================================================================
+   [24] FECHO
+============================================================================ */
+
+static void Tratar_Fechamento(void){
+    if(my_app_slot<0) return;
+    if(MyApp.MainWindow) gui_set_prop(MyApp.MainWindow,PROP_VISIBLE,0);
+    uint32_t* b0=(uint32_t*)(uintptr_t)IPC_WINDOW_LIST[my_app_slot].buffer_ptr_0;
+    uint32_t* b1=(uint32_t*)(uintptr_t)IPC_WINDOW_LIST[my_app_slot].buffer_ptr_1;
+    if(b0) memset(b0,0,WIN_W*WIN_H*4);
+    if(b1) memset(b1,0,WIN_W*WIN_H*4);
+    IPC_WINDOW_LIST[my_app_slot].is_active=0;
+    sys_sleep(50);
+}
+
+/* ============================================================================
+   [25] MAIN
+============================================================================ */
+
+int main(int argc,char** argv){
+    (void)argc; (void)argv;
+
+    graphics_init_app(WIN_W,WIN_H);
+    wm_init();
+
+    my_app_slot=OS_IPC_RegisterApp(APP_TITLE,WIN_W,WIN_H);
+    if(my_app_slot==-1) return -1;
+
+    graphics_set_slot(my_app_slot);
+    GUI_InitApplication(&MyApp,my_app_slot,APP_TITLE,WIN_W,WIN_H);
+    if(MyApp.MainWindow) gui_set_prop(MyApp.MainWindow,PROP_COLOR,0x0A0E18);
+
+    Gerar_Mundo(semente);
+    Init_Atmosfera();
+    Recalcular_Luz();
+    Escolher_Nascimento();
+    Inv_Criativo();
+    Nascer();
+
+    /* camara arranca centrada no jogador, sem suavizacao inicial */
+    cam_x=g_p.x+g_p.w*0.5f-(float)GW*0.5f;
+    cam_y=g_p.y+g_p.h*0.5f-(float)GH*0.5f;
+    {
+        float mx=(float)(WORLD_COLS*TILE-GW);
+        float my=(float)(WORLD_ROWS*TILE-GH);
+        if(cam_x<0)cam_x=0; if(cam_x>mx)cam_x=mx;
+        if(cam_y<0)cam_y=0; if(cam_y>my)cam_y=my;
+        cam_ix=(int)(cam_x+0.5f);      /* <<< acrescentar */
+        cam_iy=(int)(cam_y+0.5f);      /* <<< acrescentar */
+    }
+
+    mouse_x=GX+GW/2;
+    mouse_y=GY+GH/2;
+    dia_timer=CFG_DIA_FRAMES/2;
+    Msg("CRIATIVO — F voa, G sobrevive, clique edita");
+
+    Flush();
+
+    bool ultimo_foco=false;
+    uint64_t kb_ant=0;
+    static int mouse_down=0, click_quiet=3;
+    static int ultimo_x=0, ultimo_y=0;
+
+    while(1){
+        if(IPC_WINDOW_LIST[my_app_slot].is_active==0){ Tratar_Fechamento(); break; }
+
+        bool focado=(IPC_CONTROL->active_focus_slot==my_app_slot);
+        if(focado!=ultimo_foco){
+            ultimo_foco=focado;
+            if(MyApp.MainWindow) ((TForm*)MyApp.MainWindow)->ActiveFocus=focado;
+            if(!focado){
+                k_esq=k_dir=k_cima=k_baixo=k_corre=k_pulo=false;
+                mouse_esq=false;
+                kb_ant=0;
+            }
+        }
+
+        uint64_t kb=0;
+        if(focado) kb=sys_key_state();
+
+        /* ---------------- TECLADO ---------------- */
+        if(focado){
+            k_esq   = (kb&KB_LEFT)!=0;
+            k_dir   = (kb&KB_RIGHT)!=0;
+            k_cima  = (kb&KB_UP)!=0;
+            k_baixo = (kb&KB_DOWN)!=0;
+            k_corre = (kb&KB_SHIFT)!=0;
+
+            uint64_t mask_pulo = KB_SPACE|KB_UP;
+            bool pulo_agora=(kb&mask_pulo)!=0;
+            if(pulo_agora && !(kb_ant&mask_pulo) && !pausado)
+                g_p.jump_buf=JUMP_BUF_C;
+            k_pulo=pulo_agora;
+
+#ifdef KB_F
+            if((kb&KB_F)&&!(kb_ant&KB_F)){
+                if(g_modo==MODO_CRIATIVO){
+                    g_p.voando=!g_p.voando;
+                    Msg(g_p.voando?"VOO LIGADO":"VOO DESLIGADO");
+                } else Msg("VOO SO NO CRIATIVO (G)");
+            }
+#endif
+#ifdef KB_G
+            if((kb&KB_G)&&!(kb_ant&KB_G)) Alternar_Modo();
+#endif
+#ifdef KB_Q
+            if((kb&KB_Q)&&!(kb_ant&KB_Q)){
+                g_slot--; if(g_slot<0) g_slot=CF_INV_SLOTS-1;
+                if(g_inv[g_slot].tipo!=B_AR) Msg(g_blocos[g_inv[g_slot].tipo].nome);
+            }
+#endif
+#ifdef KB_E
+            if((kb&KB_E)&&!(kb_ant&KB_E)){
+                g_slot++; if(g_slot>=CF_INV_SLOTS) g_slot=0;
+                if(g_inv[g_slot].tipo!=B_AR) Msg(g_blocos[g_inv[g_slot].tipo].nome);
+            }
+#endif
+#ifdef KB_P
+            if((kb&KB_P)&&!(kb_ant&KB_P)){
+                pausado=!pausado;
+                Msg(pausado?"PAUSADO":"A CONTINUAR");
+            }
+#endif
+            if((kb&KB_N)&&!(kb_ant&KB_N)){
+                semente=semente*1664525u+1013904223u;
+                Gerar_Mundo(semente);
+                Init_Atmosfera();
+                Recalcular_Luz();
+                Escolher_Nascimento();
+                Nascer();
+                if(g_modo==MODO_CRIATIVO) Inv_Criativo(); else Inv_Limpar();
+                cam_x=g_p.x-(float)GW*0.5f;
+                cam_y=g_p.y-(float)GH*0.5f;
+                if(cam_x<0)cam_x=0;
+                if(cam_y<0)cam_y=0;
+                cam_ix=(int)(cam_x+0.5f);
+                cam_iy=(int)(cam_y+0.5f);
+                Msg("NOVO MUNDO");
+            }
+            if((kb&KB_ESC)&&!(kb_ant&KB_ESC)){ Tratar_Fechamento(); break; }
+
+            kb_ant=kb;
+
+            /* teclas 1..9 pelo canal de caracteres */
+            char key=get_key();
+            if(key>='1'&&key<='9'){
+                int s=key-'1';
+                if(s<CF_INV_SLOTS){
+                    g_slot=s;
+                    if(g_inv[g_slot].tipo!=B_AR)
+                        Msg(g_blocos[g_inv[g_slot].tipo].nome);
+                }
+            }
+        }
+
+        /* ---------------- RATO ----------------
+           O IPC entrega posicao no clique. Enquanto o botao esta down,
+           os reenvios actualizam o cursor e continuam a escavar.
+           
+           Botao 0 = esquerdo (partir), outro = direito (colocar). */
+                /* ---------------- RATO ----------------
+           Uma accao por pressao de botao. O Explorer reenvia
+           has_click_event enquanto o botao esta down; sem o latch
+           colocavamos e escavavamos alternadamente.
+           
+           Regra: celula vazia -> coloca; celula com bloco -> escava.
+           Depois de agir, so volta a agir se mudarmos de celula. */
+        if(IPC_WINDOW_LIST[my_app_slot].has_click_event==1){
+            IPC_WINDOW_LIST[my_app_slot].has_click_event=0;
+            click_quiet=0;
+            int rx=IPC_WINDOW_LIST[my_app_slot].local_click_x;
+            int ry=IPC_WINDOW_LIST[my_app_slot].local_click_y;
+            ultimo_x=rx; ultimo_y=ry;
+            mouse_down=1;
+            mouse_x=rx; mouse_y=ry;
+
+            if(focado && !pausado && morte_timer==0 &&
+               rx>=GX && rx<GX+GW && ry>=GY && ry<GY+GH){
+
+                Atualizar_Rato();
+                Atualizar_Cursor();
+
+                int t=Cel(cur_c,cur_r);
+                bool vazio=(t==B_AR||t==B_AGUA);
+
+                if(vazio){
+                    /* colocar: uma vez por celula, com cooldown */
+                    mouse_esq=false;
+                    if(acao_cool==0 && cur_alcance){
+                        Colocar_Bloco();
+                        acao_cool=10;
+                        acao_feita=true;
+                    }
+                } else {
+                    /* escavar: precisa de segurar, e so numa celula
+                       que ainda nao foi tocada nesta pressao */
+                    if(!acao_feita) mouse_esq=true;
+                }
+            }
+            events_process_mouse(rx,ry,1,0);
+            GUI_ProcessMouseClick(&MyApp,rx,ry);
+        } else {
+            if(click_quiet<3) click_quiet++;
+        }
+
+        if(click_quiet>=3 && mouse_down){
+            events_process_mouse(ultimo_x,ultimo_y,0,0);
+            GUI_MouseRelease(&MyApp);
+            mouse_down=0;
+            mouse_esq=false;
+            acao_feita=false;
+            Escavar_Reset();
+        }
+
+        Update_Game();
+        Flush();
+        sys_sleep(focado?16:32);
+    }
+
+    sys_exit();
+    return 0;
+}
