@@ -1240,7 +1240,7 @@ O código-fonte do LBF-OS64 BITS está disponível no GitHub.
 
 Repositório oficial:
 
-https://github.com/Getulio-Franco/LBF-OS64-BITS_v4.6.5_Kernel_4.6_Runtime_7.8
+https://github.com/Getulio-Franco/LBF-OS64-BITS-Kernel_5.1_Runtime_7.9
 
 Acesse o repositório para consultar os arquivos, acompanhar as atualizações e conhecer a evolução do projeto.
 
